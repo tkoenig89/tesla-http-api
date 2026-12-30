@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/L480/tesla-http-api/internal/logger"
@@ -22,13 +23,70 @@ type Config struct {
 var (
 	Healthy     bool
 	AccessToken string
+
+	connect = request.Connect // replaced in tests
 )
+
+// refreshTokenCandidates returns the refresh tokens to try, in order: the last
+// token saved to disk, then the configured one.
+func refreshTokenCandidates(c Config) []string {
+	var candidates []string
+	if file, err := os.ReadFile(c.RefreshTokenFilePath); err == nil {
+		if token := strings.TrimSpace(string(file)); token != "" {
+			candidates = append(candidates, token)
+		}
+	}
+	token := strings.TrimSpace(c.RefreshToken)
+	if len(candidates) == 0 || (token != "" && token != candidates[0]) {
+		candidates = append(candidates, token)
+	}
+	return candidates
+}
+
+// requestToken exchanges a refresh token and returns the status code and body.
+func requestToken(clientId string, refreshToken string) (int, []byte, error) {
+	form := url.Values{}
+	form.Add("grant_type", "refresh_token")
+	form.Add("client_id", clientId)
+	form.Add("refresh_token", refreshToken)
+
+	resp, err := connect(request.Endpoint{
+		Url:                "https://auth.tesla.com/oauth2/v3/token",
+		Method:             "POST",
+		Headers:            map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
+		Body:               form.Encode(),
+		InsecureSkipVerify: false,
+	})
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, body, err
+}
+
+// exchangeRefreshToken tries the saved refresh token and falls back to the
+// configured one if the saved token is rejected.
+func exchangeRefreshToken(c Config) (status int, body []byte, err error) {
+	candidates := refreshTokenCandidates(c)
+	for i, token := range candidates {
+		status, body, err = requestToken(c.ClientId, token)
+		rejected := err == nil && (status == 400 || status == 401)
+		if !rejected {
+			break
+		}
+		if i < len(candidates)-1 {
+			logger.Warning("Saved refresh token was rejected, trying the configured refresh token: %s", string(body))
+		}
+	}
+	return status, body, err
+}
 
 func RefreshToken(c Config) {
 	tokenTimer := time.NewTimer(0)
 	refreshInterval := 6 * time.Hour
 	retryInterval := 5 * time.Minute
-	var latestRefreshToken string
 
 	type response struct {
 		AccessToken  string `json:"access_token"`
@@ -41,44 +99,15 @@ func RefreshToken(c Config) {
 	for {
 		<-tokenTimer.C
 		logger.Info("Refreshing access token ...")
-		file, err := os.ReadFile(c.RefreshTokenFilePath)
-
-		if err != nil {
-			latestRefreshToken = c.RefreshToken
-		} else {
-			latestRefreshToken = string(file)
-		}
-
-		form := url.Values{}
-		form.Add("grant_type", "refresh_token")
-		form.Add("client_id", c.ClientId)
-		form.Add("refresh_token", latestRefreshToken)
-		tokenEndpoint := request.Endpoint{
-			Url:                "https://auth.tesla.com/oauth2/v3/token",
-			Method:             "POST",
-			Headers:            map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
-			Body:               form.Encode(),
-			InsecureSkipVerify: false,
-		}
-
-		resp, err := request.Connect(tokenEndpoint)
+		status, body, err := exchangeRefreshToken(c)
 		if err != nil {
 			Healthy = false
-			logger.Error("Failed to connect to token endpoint: %s", err)
+			logger.Error("Failed to request access token: %s", err)
 			tokenTimer.Reset(retryInterval)
 			continue
 		}
 
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			Healthy = false
-			logger.Error("Failed to retrieve response body: %s", err)
-			tokenTimer.Reset(retryInterval)
-			continue
-		}
-
-		if resp.StatusCode == 200 {
+		if status == 200 {
 			Healthy = true
 			logger.Info("Access token refresh successful")
 			logger.Info("Next access token refresh scheduled in %s hours", strconv.FormatFloat(refreshInterval.Hours(), 'g', 2, 64))
